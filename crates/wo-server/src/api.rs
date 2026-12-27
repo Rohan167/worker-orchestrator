@@ -9,13 +9,13 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::sync::oneshot;
 use tracing::{Instrument, field};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use wo_core::{
-    Error, LeasedTask, Outcome, QueueAction, QueueConfig, QueueStats, ResourceConfig,
+    Error, LeasedTask, Outcome, QueueAction, QueueConfig, QueueStats, RateLimit, ResourceConfig,
     SubmitRequest, TaskId, TaskState, TaskView,
 };
 use wo_store::{AuditQuery, DeadLetterEntry, DeadLetterQuery};
@@ -256,27 +256,50 @@ async fn get_queue(
         .ok_or_else(|| ApiError::Domain(Error::Invalid(format!("queue {name} does not exist"))))
 }
 
+/// A queue update. A client that does not know the rate limit fields must not remove a limit
+/// by leaving them out: a missing `rate_limit` or `resource` keeps the current value, and only
+/// an explicit `null` removes it.
+#[derive(Deserialize)]
+struct QueueUpdate {
+    #[serde(flatten)]
+    config: QueueConfig,
+    #[serde(default, deserialize_with = "present")]
+    rate_limit: Option<Option<RateLimit>>,
+    #[serde(default, deserialize_with = "present")]
+    resource: Option<Option<String>>,
+}
+
+/// Runs only for a key that is present: `null` gives `Some(None)`, a value `Some(Some(v))`.
+/// A missing key falls back to the field's default, `None`.
+fn present<'de, T, D>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
 async fn configure_queue(
     State(st): State<Arc<AppState>>,
     Path(name): Path<String>,
-    Json(body): Json<serde_json::Value>,
+    Json(update): Json<QueueUpdate>,
 ) -> ApiResult<Json<QueueConfig>> {
-    // A client that does not know the rate limit fields must not remove a limit by leaving
-    // them out, so only an explicit `null` does.
-    let keep_rate_limit = body.get("rate_limit").is_none();
-    let keep_resource = body.get("resource").is_none();
-    let mut config: QueueConfig =
-        serde_json::from_value(body).map_err(|e| Error::Invalid(e.to_string()))?;
+    let QueueUpdate {
+        mut config,
+        rate_limit,
+        resource,
+    } = update;
     let config = st
         .run_durable(|inner, _| -> Result<_, Error> {
-            if let Some(current) = inner.sched.queue_config(&name) {
-                if keep_rate_limit {
-                    config.rate_limit = current.rate_limit;
-                }
-                if keep_resource {
-                    config.resource.clone_from(&current.resource);
-                }
-            }
+            let current = inner.sched.queue_config(&name);
+            config.rate_limit = match rate_limit {
+                Some(given) => given,
+                None => current.and_then(|c| c.rate_limit),
+            };
+            config.resource = match resource {
+                Some(given) => given,
+                None => current.and_then(|c| c.resource.clone()),
+            };
             inner.sched.configure_queue(&name, config)?;
             Ok(inner.sched.queue_config(&name).cloned().unwrap_or_default())
         })
