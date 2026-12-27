@@ -259,10 +259,24 @@ async fn get_queue(
 async fn configure_queue(
     State(st): State<Arc<AppState>>,
     Path(name): Path<String>,
-    Json(config): Json<QueueConfig>,
+    Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<QueueConfig>> {
+    // A client that does not know the rate limit fields must not remove a limit by leaving
+    // them out, so only an explicit `null` does.
+    let keep_rate_limit = body.get("rate_limit").is_none();
+    let keep_resource = body.get("resource").is_none();
+    let mut config: QueueConfig =
+        serde_json::from_value(body).map_err(|e| Error::Invalid(e.to_string()))?;
     let config = st
         .run_durable(|inner, _| -> Result<_, Error> {
+            if let Some(current) = inner.sched.queue_config(&name) {
+                if keep_rate_limit {
+                    config.rate_limit = current.rate_limit;
+                }
+                if keep_resource {
+                    config.resource.clone_from(&current.resource);
+                }
+            }
             inner.sched.configure_queue(&name, config)?;
             Ok(inner.sched.queue_config(&name).cloned().unwrap_or_default())
         })
@@ -1273,11 +1287,11 @@ async fn poll(State(st): State<Arc<AppState>>, Json(body): Json<PollBody>) -> Js
             });
         }
         // A rate limit frees up with time, not with an event.
-        let wake = st
-            .run(|inner, now| inner.sched.rate_wait(&body.queue, now))
-            .map_or(deadline, |wait| {
-                deadline.min(Instant::now() + wait.max(MIN_RATE_SLEEP))
-            });
+        // A poll that asks for no tasks has nothing to wake up for.
+        let rate_wait = (max > 0).then(|| st.rate_wait(&body.queue)).flatten();
+        let wake = rate_wait.map_or(deadline, |wait| {
+            deadline.min(Instant::now() + wait.max(MIN_RATE_SLEEP))
+        });
         tokio::select! {
             () = &mut notified => {}
             () = tokio::time::sleep_until(wake.into()) => {}

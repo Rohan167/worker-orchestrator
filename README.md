@@ -312,10 +312,13 @@ Migrations run on start.
 ### Rate limits
 
 A downstream system that allows only so many requests per second is protected with a token
-bucket: `rate_per_sec` on average, at most `burst` (default 1) at once.
+bucket: `rate_per_sec` on average, at most `burst` (default 1) at once. While callers are
+waiting for tokens, up to 10 more can build up, so that late wake-ups do not lower the rate.
 
 - For one queue, set `"rate_limit": {"rate_per_sec": 50}` in its configuration. It limits
   task starts, retries included.
+- A queue update that leaves out `rate_limit` or `resource` keeps the current value, so that
+  workers that configure their queue do not remove a limit. Send `null` to remove one.
 - For a system that several queues call, create a resource and name it in each queue:
 
 ```sh

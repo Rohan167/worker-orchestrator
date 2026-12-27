@@ -1416,13 +1416,21 @@ impl Scheduler {
         Ok(wait)
     }
 
-    /// For a queue with ready tasks held back by a rate limit: when to poll it again.
-    pub fn rate_wait(&mut self, queue_name: &str, now: Instant) -> Option<Duration> {
+    /// For a queue whose task starts are rate limited and that has a task `poll_submitted`
+    /// would hand out: how long until then, zero if a token is there already. `None`: no
+    /// rate limit is in the way, so only a change of the queue can bring work.
+    pub fn rate_wait(&mut self, queue_name: &str, up_to: u64, now: Instant) -> Option<Duration> {
         let queue = self.queues.get_mut(queue_name)?;
-        let limited = queue.config.rate_limit.is_some() || queue.config.resource.is_some();
+        let limited = queue.config.rate_limit.is_some()
+            || queue
+                .config
+                .resource
+                .as_ref()
+                .and_then(|name| self.resources.get(name))
+                .is_some_and(|r| r.config.mode == LimitMode::TaskStart);
         if !limited
             || queue.config.paused
-            || queue.ready.is_empty()
+            || queue.next_ready(up_to).is_none()
             || queue.running >= queue.config.max_running
         {
             return None;

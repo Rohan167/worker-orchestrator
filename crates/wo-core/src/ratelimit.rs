@@ -10,10 +10,13 @@ pub const MAX_RATE: u32 = 100_000;
 /// While someone waits, tokens worth this much time are kept beyond `burst`, so that a
 /// waiter waking a little late does not lower the rate.
 const LATE_SLACK_SECS: f64 = 0.05;
+/// Most tokens kept that way, so that a high rate does not turn the slack into a big burst.
+const LATE_SLACK_TOKENS: f64 = 10.0;
 /// How long past its retry time a refused caller still counts as waiting.
 const WAIT_GRACE: Duration = Duration::from_millis(100);
 
-/// A rate: `rate_per_sec` on average, at most `burst` at once.
+/// A rate: `rate_per_sec` on average, at most `burst` at once (up to 10 more while callers
+/// are waiting for tokens).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RateLimit {
     pub rate_per_sec: u32,
@@ -72,7 +75,7 @@ impl Bucket {
             .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
         let mut cap = f64::from(limit.burst.max(1));
         if self.waited_until.is_some_and(|t| now <= t) {
-            cap += rate * LATE_SLACK_SECS;
+            cap += (rate * LATE_SLACK_SECS).min(LATE_SLACK_TOKENS);
         }
         self.tokens = (self.tokens + elapsed.as_secs_f64() * rate).min(cap);
         self.updated = Some(self.updated.map_or(now, |t| t.max(now)));

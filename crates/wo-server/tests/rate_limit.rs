@@ -125,3 +125,35 @@ async fn limiting_each_call_holds_the_rate_despite_slow_steps() -> TestResult {
     assert!((95.0..=105.0).contains(&rate), "{rate}");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_queue_update_without_limit_fields_keeps_the_limits() -> TestResult {
+    let sched = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    let st = AppState::in_memory(sched)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let client = Client::new(base.clone())?;
+    let app = api::router(st);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    client
+        .configure_resource("downstream", &resource(100, LimitMode::TaskStart))
+        .await?;
+
+    let http = reqwest::Client::new();
+    let put = async |body: Value| -> Result<Value, reqwest::Error> {
+        let url = format!("{base}/v1/queues/q");
+        let response = http.put(url).json(&body).send().await?;
+        response.error_for_status()?.json().await
+    };
+    let limit = json!({"rate_per_sec": 5, "burst": 1});
+    put(json!({"resource": "downstream", "rate_limit": limit})).await?;
+
+    let kept = put(json!({"retry_backoff_ms": 10})).await?;
+    assert_eq!(kept.get("resource"), Some(&json!("downstream")));
+    assert_eq!(kept.get("rate_limit"), Some(&limit));
+
+    let removed = put(json!({"resource": null, "rate_limit": null})).await?;
+    assert_eq!(removed.get("resource"), None);
+    assert_eq!(removed.get("rate_limit"), None);
+    Ok(())
+}

@@ -137,8 +137,44 @@ fn a_paused_queue_asks_for_no_rate_limit_wakeups() -> TestResult {
     s.configure_resource("r", resource(10, LimitMode::TaskStart))?;
     queue_using(&mut s, "q", "r")?;
     fill(&mut s, "q", 5, t0)?;
-    assert!(s.rate_wait("q", t0).is_some());
+    assert!(s.rate_wait("q", u64::MAX, t0).is_some());
     s.control_queue("q", QueueAction::Pause, false, "test", None, t0)?;
-    assert_eq!(s.rate_wait("q", t0), None);
+    assert_eq!(s.rate_wait("q", u64::MAX, t0), None);
+    Ok(())
+}
+
+#[test]
+fn wakeups_are_asked_for_only_when_a_rate_limit_holds_a_task_back() -> TestResult {
+    let mut s = scheduler();
+    let t0 = Instant::now();
+    s.configure_resource("calls", resource(10, LimitMode::PerCall))?;
+    queue_using(&mut s, "per_call", "calls")?;
+    fill(&mut s, "per_call", 1, t0)?;
+    assert_eq!(s.rate_wait("per_call", u64::MAX, t0), None);
+
+    s.configure_resource("starts", resource(10, LimitMode::TaskStart))?;
+    queue_using(&mut s, "q", "starts")?;
+    let before = s.last_submit_seq();
+    fill(&mut s, "q", 1, t0)?;
+    // Not committed yet: the commit wakes the poll.
+    assert_eq!(s.rate_wait("q", before, t0), None);
+    // A token freed up since the poll found none: try again at once.
+    assert_eq!(s.rate_wait("q", u64::MAX, t0), Some(Duration::ZERO));
+    Ok(())
+}
+
+#[test]
+fn a_high_rate_adds_only_a_few_tokens_to_a_waited_for_burst() -> TestResult {
+    let mut s = scheduler();
+    let t0 = Instant::now();
+    s.configure_resource("r", resource(10_000, LimitMode::PerCall))?;
+    assert_eq!(s.acquire("r", t0)?, None);
+    assert!(s.acquire("r", t0)?.is_some());
+    let later = t0 + Duration::from_millis(50);
+    let mut at_once = 0;
+    while s.acquire("r", later)?.is_none() {
+        at_once += 1;
+    }
+    assert_eq!(at_once, 11);
     Ok(())
 }
